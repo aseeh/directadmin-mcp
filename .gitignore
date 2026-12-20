@@ -1,0 +1,15 @@
+node_modules/
+.env*
+credentials.json
+*.log
+.npmrc
+*.pem
+*.key
+*.sql
+*.sql.gz
+*.zip
+backups/
+generated/
+staging/
+coverage/
+.DS_Store

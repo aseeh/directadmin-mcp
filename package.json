@@ -1,14 +1,48 @@
 {
-  "name": "asura-hosting-mcp",
-  "version": "0.2.0",
-  "private": true,
+  "name": "@aseeh/directadmin-mcp",
+  "version": "0.5.0",
+  "description": "Manage DirectAdmin hosting over MCP with local profiles, read-only access and change previews.",
   "type": "module",
-  "engines": {"node": ">=22.18"},
+  "license": "MIT",
+  "author": "aseeh",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/aseeh/directadmin-mcp.git"
+  },
+  "homepage": "https://github.com/aseeh/directadmin-mcp#readme",
+  "bugs": {
+    "url": "https://github.com/aseeh/directadmin-mcp/issues"
+  },
+  "keywords": ["directadmin", "mcp", "hosting", "model-context-protocol"],
+  "bin": {
+    "directadmin-mcp": "bin/directadmin-mcp.js"
+  },
+  "files": [
+    "bin/directadmin-mcp.js",
+    "dist/*.js",
+    "LICENSE",
+    "README.md",
+    "INSTALL.md",
+    "HOSTING.md",
+    "RECOVERY.md",
+    "SECURITY.md",
+    "CONTRIBUTING.md"
+  ],
+  "engines": {
+    "node": ">=22.18"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
   "scripts": {
     "start": "node src/server.ts",
     "setup": "node src/setup.ts",
+    "doctor": "node src/doctor.ts",
     "check": "tsc --noEmit",
-    "test": "node --test test/*.test.ts"
+    "build": "tsc -p tsconfig.build.json",
+    "prepack": "npm run build",
+    "test": "node --test test/*.test.ts",
+    "test:package": "npm run build && node test/distribution.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.32.2",

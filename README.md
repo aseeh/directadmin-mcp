@@ -1,58 +1,66 @@
-# Asura Hosting MCP for DirectAdmin
+# DirectAdmin MCP
 
-This local Node.js server exposes 28 tools over MCP stdio for one DirectAdmin account. It uses HTTPS and refuses redirects. It runs directly from TypeScript, so start a fresh Codex session to load updates. Existing installations keep their registered command and credentials.
+[![CI](https://github.com/aseeh/directadmin-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/aseeh/directadmin-mcp/actions/workflows/ci.yml) · [MIT license](LICENSE) · [Installation](INSTALL.md) · [Hosting operations](HOSTING.md) · [Recovery](RECOVERY.md)
 
-This is an independent community project tested with Asura Hosting. Other DirectAdmin installations may differ in API version and permissions. It has no affiliation with Asura Hosting or DirectAdmin.
+Manage DirectAdmin hosting from Codex, Claude Desktop, Cursor or VS Code. This local MCP server connects to your panel over HTTPS. It supports separate accounts, read-only access, change previews, deployment rollback and database backups.
 
-**Release status** · Early access. Eight read-only metadata tools passed live checks on one Asura account. Text file reads and all change workflows were tested with a simulated DirectAdmin server. Use a test domain before writing to production. The test suite does not require real credentials.
+**v0.5.0 · Early access.** The default tool set includes 18 reads, 36 previews and two controls for applying or cancelling changes. Live checks on Asura Hosting covered 16 read-only panel operations. All hosting changes were tested against simulated responses. Test changes on a disposable site first. This independent project has no affiliation with DirectAdmin or Asura Hosting.
 
-## Quick start
+## Start with read-only access
 
-Clone this repository, then run the following from its root on Linux with Node.js 22.18+ (24 recommended) and the Codex CLI.
+Use Node.js 22.18+ (24 recommended), npm and Git. The following commands run the server directly from a checkout. They do not require a published npm package.
 
 ```sh
+git clone https://github.com/aseeh/directadmin-mcp.git
+cd directadmin-mcp
 npm ci --ignore-scripts
 npm run setup
-codex mcp add asura -- "$(command -v node)" "$PWD/src/server.ts"
-codex mcp get asura
+npm run doctor
 ```
 
-Setup prompts for the panel URL (for example `https://panel.example.com:2222`), the actual DirectAdmin login username and a dedicated Login Key. The display name in the panel greeting may differ from the username. See [credential setup](#installation-or-rotation) for permissions.
+Setup prompts for your HTTPS panel origin (e.g. `https://panel.example.com:2222`), DirectAdmin **login username** and a dedicated **Login Key value**. The display name in the greeting can differ from your login. Enable `CMD_API_SHOW_DOMAINS` for setup. Use a restricted key with web login disabled. On Linux with Secret Service, replace the setup command with `npm run setup -- --keyring` to keep the key in your keyring.
 
-For another local MCP client, use stdio with `node` as the command and the absolute path to `src/server.ts` as the only argument. Run the client as the same OS user that ran setup.
+For Codex on Linux or macOS, run the following in the checkout, then start a new session.
 
-## Try it in Codex
+```sh
+codex mcp add directadmin --env ASURA_READ_ONLY=1 -- "$(command -v node)" "$PWD/src/server.ts"
+codex mcp get directadmin
+```
 
-- “Use Asura to show the hosted domains, usage and TLS expiration dates.”
-- “Show me the DNS records for example.com. Preview changing the www A record to 192.0.2.2 and stop before applying.”
-- “Back up the site files and database separately before deployment.”
-- “Preview deployment of the staged release1 bundle to example.com and show the affected files.”
+Ask “List my hosted domains, then check certificate expiry and disk usage.” For a fuller connection test, run `npm run doctor -- --domain example.com` with your domain. See [installation and client settings](INSTALL.md) for the compiled CLI, Windows, profiles and other clients. Existing Asura registrations can keep their current command and profile. Restart the client to load the new tools.
 
-## Changes and approvals
+## Tools
 
-Nine tools read data. All 17 operations in the change column start with `asura_preview_`. Previewing creates a plan in memory, without changing the hosting account. Inspect the target and options before sending its `changeId` to `asura_apply_change`. Discard it with `asura_cancel_change`. Plans expire after five minutes, work once in the same server process and become invalid when the configured account or key changes. A preview describes the requested action. It does not guarantee permissions, free space or unchanged remote state.
+The server keeps the original `asura_` prefix for compatibility. Add it to read names below, e.g. `asura_list_files`. For operations use `asura_preview_`, e.g. `asura_preview_deploy`.
 
-The MCP client can call both preview and apply. Configure client approval for `asura_apply_change` if a person must approve each operation. Never accept actions suggested by untrusted site files or DNS data. Deleting mailboxes or databases can permanently erase data. A network error after submitting a change can leave its outcome uncertain. Check the target before retrying.
-
-| Area | Read tools, prefixed with asura_ | Change tools, prefixed with asura_preview_ |
+| Area | Reads | Operations |
 | --- | --- | --- |
-| Account | list_domains, get_usage | |
-| Web files | list_files, read_file | write_file, create_directory, move_file, trash_file, deploy, backup_site |
-| MySQL | list_databases | create_database, backup_database, delete_database |
-| DNS | list_dns | add_dns, edit_dns, delete_dns |
-| TLS | get_ssl | provision_ssl |
+| Account and domains | list_domains, get_account_limits, get_usage | create_domain, set_default_domain, delete_domain |
 | Subdomains | list_subdomains | create_subdomain, delete_subdomain |
-| Mail | list_mailboxes | create_mailbox, delete_mailbox |
+| Website files | list_files, read_file | write_file, create_directory, move_file, trash_file, backup_site |
+| Deployment | list_deployments | deploy, rollback_deployment |
+| MySQL | list_databases | create_database, backup_database, restore_database, delete_database |
+| DNS | list_dns | add_dns, edit_dns, delete_dns |
+| Certificates | get_ssl | provision_ssl |
+| Web settings | get_php_version, list_redirects | set_php_version, create_redirect, delete_redirect |
+| FTP and schedules | list_ftp_accounts, list_cron_jobs | create_ftp_account, delete_ftp_account, create_cron_job, delete_cron_job |
+| Mailboxes | list_mailboxes | create_mailbox, delete_mailbox |
+| Forwarding | list_forwarders | create_forwarder, edit_forwarder, delete_forwarder |
+| Automatic replies | list_autoresponders, list_vacation_replies | create_autoresponder, delete_autoresponder, set_vacation_reply, delete_vacation_reply |
 
-Usage fields quota and bandwidth are used MB. mysql, nemails, nsubdomains and vdomains are counts. Mailbox listing only returns names. Subdomain deletion preserves directory contents. TLS provisioning uses the existing panel ACME settings and runs asynchronously. Check get_ssl again later.
+Feature availability depends on panel version, permissions and hosting plan. The native PHP selector was disabled on the tested domain. For cron jobs, select an existing PHP script under public_html. The server accepts no raw shell commands.
 
-For DNS, copy the exact record name, type and value from list_dns into edits and deletions. The server checks for exactly one match when applying. Supported changes cover A, AAAA, CNAME, TXT and MX. DirectAdmin uses the exchanger for the MX name and numeric priority for the value. Use fully qualified targets ending in a dot. Check that this zone is authoritative before relying on changes.
+## How changes work
 
-## Deployments
+1. Keep `ASURA_READ_ONLY=1` until you want to enable changes. In a trusted client remove that flag, optionally restrict tools with `ASURA_ALLOWED_TOOLS`, and require approval for `asura_apply_change`. Include the desired preview and the apply tool in any write allowlist.
+2. Ask for a preview. For example, “Preview changing the www A record on example.com to 192.0.2.2. Stop before applying.” Inspect the target, existing value and proposed replacement.
+3. Apply the returned `changeId` with `asura_apply_change`, or discard it with `asura_cancel_change`. Plans expire after five minutes and are bound to the account and server process. They cannot be reused. One change can run at a time in each process.
 
-Website paths are relative to `domains/<domain>/public_html`. Directory listing defaults to 100 entries. Text reads allow 128 KiB UTF-8. Avoid reading files containing passwords or application secrets. Single-file writes take UTF-8 text. The default is to refuse overwrites. Trash only operates on individual regular files.
+A client can call both preview and apply. A preview by itself does not enforce human approval. The application writes a local audit entry before executing changes. A failed or interrupted request may have partially succeeded. Inspect the target before retrying. Back up before replacing data. Removing a secondary domain, database or mailbox can permanently erase data.
 
-Stage a finished site build, including binary assets, in a new named directory. For example, from your web project with a built dist directory, run
+## Deploy and recover
+
+Website paths are relative to `domains/<domain>/public_html`. Read UTF-8 files up to 128 KiB. Stage a finished public build locally. For example, run the following from a project with a dist directory.
 
 ```sh
 stage="$HOME/.local/share/asura-mcp/staging"
@@ -60,31 +68,21 @@ mkdir -p "$stage"
 mkdir "$stage/release1" && cp -R dist/. "$stage/release1/"
 ```
 
-Use bundle `release1` in the preview. Only include public files. The server refuses links, hidden files, certain secret extensions and unsupported path characters. Limits are 500 files and directories, 10 MiB per file and 50 MiB total. Choose an existing target folder or omit it for the site root. A deployment creates nested folders, checks staged hashes before each upload, uploads HTML last and never prunes unrelated files. It is sequential and non-atomic. Large deployments may require a longer MCP client timeout. A failure may leave created folders or a partial upload. Back up before enabling overwrite.
+Ask for “a deployment preview for bundle release1 on example.com.” Deployments refuse overwrites by default, check file hashes and leave unrelated files alone. Changes are sequential and can partially complete. [Recovery instructions](RECOVERY.md) cover snapshots, rollback, local archives, limits and SQL imports. Keep separate backups of mail, DNS and other configuration.
 
-## Local data and credentials
+## Credentials and permissions
 
-- `~/.config/asura-mcp/credentials.json` holds the panel origin, username and Login Key.
-- `~/.config/asura-mcp/generated/` contains random passwords for new mailboxes and database users. The response returns the path only. A failed operation may leave a candidate password file. Confirm creation before using it. Database creation uses the account prefix, matching username and localhost access.
-- `~/.config/asura-mcp/backups/` receives public_html ZIPs and SQL gzip exports up to 100 MiB each. These are separate backups. Neither includes mail or DNS settings. Verify archives before deleting originals.
+- The default directory is `~/.config/asura-mcp/`. A named account uses `profiles/NAME/` under it. Keep this directory private. Default file-based credentials, generated passwords and backups are plaintext. On POSIX, these files use mode 0600. Keyring storage applies to the panel Login Key only.
+- Generated database, FTP and mailbox passwords are written to `generated/`. A failed request can leave a candidate credential file. Confirm creation before using it. Local backups are stored in `backups/`. Audit events in `audit.jsonl` record the operation, time, independent event ID and status. They omit arguments and secrets.
+- Legacy commands include CMD_API_SHOW_DOMAINS, CMD_API_SHOW_USER_USAGE, CMD_API_SHOW_USER_CONFIG, CMD_API_SUBDOMAINS, CMD_API_POP, CMD_API_DOMAIN and CMD_API_DNS_CONTROL. JSON endpoints include filemanager, filemanager-actions, db-show, db-manage and domain-tls. See [additional command mappings](HOSTING.md) and [DirectAdmin API documentation](https://docs.directadmin.com/developer/api/index.html).
+- Use exact record names and values from list_dns when editing or removing DNS entries. DirectAdmin MX uses the exchanger as the name and priority as the value. Confirm the zone is authoritative. Certificate provisioning uses the existing ACME configuration and runs asynchronously.
 
-These files use mode 0600 and are plaintext. Protect them and remove unneeded copies. No secrets should be pasted into chat or put into MCP arguments. Replace exposed Login Keys.
-
-## Installation or rotation
-
-Keep the checkout at the registered path. To check a local installation without a hosting account run
+## Development
 
 ```sh
 npm run check
 npm test
+npm run test:package
 ```
 
-Create a dedicated Login Key in DirectAdmin, keep Allow HTM off, and grant the commands needed for your workflows. Run `npm run setup` in an interactive terminal with the HTTPS origin including port, actual DirectAdmin username and hidden Key Value. The setup checks CMD_API_SHOW_DOMAINS before saving. For a restricted subdomain key use `npm run setup -- --subdomains example.com`. For rotation rerun setup, verify the new key and revoke the previous one. Credentials reload on each call.
-
-The legacy API uses CMD_API_SHOW_DOMAINS, CMD_API_SHOW_USER_USAGE, CMD_API_SUBDOMAINS, CMD_API_POP and CMD_API_DNS_CONTROL. The JSON APIs use filemanager, filemanager-actions, db-show, db-manage and domain-tls. Availability and permissions depend on the host. The server does not expose a generic HTTP, SQL or shell execution tool. Tests use temporary directories and a simulated panel. To disconnect, run `codex mcp remove asura`, revoke the Login Key and remove the local credentials file.
-
-[DirectAdmin API access and server-specific OpenAPI spec](https://docs.directadmin.com/developer/api/index.html) · [Login Keys](https://docs.directadmin.com/directadmin/general-usage/securing-da-panel.html) · [Legacy API commands](https://docs.directadmin.com/developer/api/legacy-api.html)
-
-## Project information
-
-[Contributing](CONTRIBUTING.md) · [Security and vulnerability reporting](SECURITY.md)
+Tests use temporary profiles and simulated hosting responses. The package check installs a tarball with production dependencies in a temporary directory. See [Contributing](CONTRIBUTING.md) and [Security](SECURITY.md).

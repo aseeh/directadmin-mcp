@@ -30,6 +30,10 @@ globalThis.fetch = async (url, options) => {
   };
   if (method === 'GET') {
     switch (path) {
+      case '/CMD_API_SHOW_USER_CONFIG':
+        return new Response('domain=example.com&quota=10&private=fake-key');
+      case '/CMD_API_SHOW_DOMAINS':
+        return new Response('list[]=example.com&list[]=second.example');
       case '/api/filemanager/list':
         return json({ canonicalPath: file, files: [], filesTotal: 0 });
       case '/api/filemanager/stat':
@@ -70,6 +74,13 @@ globalThis.fetch = async (url, options) => {
   if (method === 'POST') {
     if (body instanceof URLSearchParams) {
       const action = body.get('action');
+      if (
+        path === '/CMD_API_DOMAIN' &&
+        body.get('confirmed') === 'yes' &&
+        body.get('select0') === 'second.example' &&
+        body.get('delete') === 'yes'
+      )
+        return new Response('error=0');
       if (body.get('domain') !== 'example.com') throw Error();
       if (
         path === '/CMD_API_POP' &&

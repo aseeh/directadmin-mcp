@@ -1,3 +1,7 @@
+import { registerRecovery } from './recovery.ts';
+import { registerDomains } from './domains.ts';
+import { registerHosting } from './hosting.ts';
+import { permit, audit } from './policy.ts';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
@@ -21,7 +25,7 @@ import {
   backup,
 } from './account.ts';
 
-const server = new McpServer({ name: 'asura-hosting', version: '0.2.0' });
+const server = new McpServer({ name: 'directadmin-mcp', version: '0.5.0' });
 const annotations = { readOnlyHint: true, destructiveHint: false, openWorldHint: true };
 const domain = z
   .string()
@@ -45,57 +49,39 @@ async function run(action: (api: Panel, config: Config) => Promise<unknown>) {
   }
 }
 
-server.registerTool(
-  'asura_list_domains',
-  {
-    description: 'List domains hosted on the configured Asura DirectAdmin account.',
-    annotations,
-  },
-  () => run(async (api) => ({ domains: await api.domains() })),
+register('list_domains', 'List hosted domains for the configured DirectAdmin account.', {}, async (api) => ({
+  domains: await api.domains(),
+}));
+register(
+  'get_usage',
+  'Get usage. quota and bandwidth are MB, mysql is the database count.',
+  {},
+  async (api) => api.usage(),
+);
+register('list_subdomains', 'List subdomains for a hosted domain.', { domain }, async (api, { domain }) => ({
+  domain,
+  subdomains: await api.subdomains(domain),
+}));
+register(
+  'list_mailboxes',
+  'List mailbox names without reading mail.',
+  { domain },
+  async (api, { domain }) => ({ domain, mailboxes: await api.mailboxes(domain) }),
 );
 
-server.registerTool(
-  'asura_get_usage',
-  {
-    description:
-      'Get DirectAdmin usage. quota is disk used in MB, bandwidth is transfer in MB, mysql is database count.',
-    annotations,
-  },
-  () => run((api) => api.usage()),
-);
-
-server.registerTool(
-  'asura_list_subdomains',
-  {
-    description: 'List subdomains for a hosted domain.',
-    inputSchema: { domain },
-    annotations,
-  },
-  ({ domain }) => run(async (api) => ({ domain, subdomains: await api.subdomains(domain) })),
-);
-
-server.registerTool(
-  'asura_list_mailboxes',
-  {
-    description: 'List mailbox names for a hosted domain. Does not read messages.',
-    inputSchema: { domain },
-    annotations,
-  },
-  ({ domain }) => run(async (api) => ({ domain, mailboxes: await api.mailboxes(domain) })),
-);
-
-type Planned = { summary: object; execute: (api: Panel) => Promise<unknown> };
-const pending = new Map<string, Planned & { expires: number; identity: string }>();
+export type Register = typeof register;
+export type Plan = typeof plan;
+export type Planned = { summary: object; execute: (api: Panel) => Promise<unknown> };
+const pending = new Map<string, Planned & { expires: number; identity: string; action: string }>();
 const identity = (config: Config) => createHash('sha256').update(JSON.stringify(config)).digest('hex');
 const ttl = 5 * 60 * 1000;
 function preview(config: Config, action: string, plan: Planned) {
   const id = randomUUID();
   const expires = Date.now() + ttl;
-  const timer = setTimeout(() => pending.delete(id), ttl);
-  timer.unref();
   if (pending.size >= 16)
     throw new PublicError('Too many pending changes. Cancel unused previews or wait five minutes.');
-  pending.set(id, { ...plan, expires, identity: identity(config) });
+  setTimeout(() => pending.delete(id), ttl).unref();
+  pending.set(id, { ...plan, expires, action, identity: identity(config) });
   return {
     previewOnly: true,
     action,
@@ -106,34 +92,54 @@ function preview(config: Config, action: string, plan: Planned) {
   };
 }
 const idSchema = { changeId: z.string().uuid() };
-server.registerTool(
-  'asura_apply_change',
-  {
-    description:
-      'Execute a previously previewed operation once. Only call after user authorization for the exact action and target. Can change live hosting or delete data.',
-    inputSchema: idSchema,
-    annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true, idempotentHint: false },
-  },
-  ({ changeId }) =>
-    run(async (api, config) => {
-      const item = pending.get(changeId);
-      pending.delete(changeId);
-      if (!item || item.expires <= Date.now() || item.identity !== identity(config))
-        throw new PublicError('Preview expired, already used or account changed. Preview again.');
-      return item.execute(api);
+let applying = false;
+if (permit('apply_change', true))
+  server.registerTool(
+    'asura_apply_change',
+    {
+      description:
+        'Execute a previously previewed operation once. Only call after user authorization for the exact action and target. Can change live hosting or delete data.',
+      inputSchema: idSchema,
+      annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true, idempotentHint: false },
+    },
+    ({ changeId }) =>
+      run(async (api, config) => {
+        if (applying)
+          throw new PublicError('Another change is in progress. Wait for it to finish before applying.');
+        const item = pending.get(changeId);
+        pending.delete(changeId);
+        if (!item || item.expires <= Date.now() || item.identity !== identity(config))
+          throw new PublicError('Preview expired, already used or account changed. Preview again.');
+        if (!permit(item.action, true)) throw new PublicError('Change not allowed.');
+        applying = true;
+        const event = randomUUID();
+        let started = false;
+        try {
+          await audit(item.action, 'start', event);
+          started = true;
+          const value = await item.execute(api);
+          await audit(item.action, 'success', event);
+          return value;
+        } catch (e) {
+          if (started) await audit(item.action, 'failure', event);
+          throw e;
+        } finally {
+          applying = false;
+        }
+      }),
+  );
+if (permit('cancel_change', true))
+  server.registerTool(
+    'asura_cancel_change',
+    {
+      description: 'Discard an unapplied preview from this server session.',
+      inputSchema: idSchema,
+      annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+    },
+    async ({ changeId }) => ({
+      content: [{ type: 'text', text: JSON.stringify({ cancelled: pending.delete(changeId) }) }],
     }),
-);
-server.registerTool(
-  'asura_cancel_change',
-  {
-    description: 'Discard an unapplied preview from this server session.',
-    inputSchema: idSchema,
-    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
-  },
-  async ({ changeId }) => ({
-    content: [{ type: 'text', text: JSON.stringify({ cancelled: pending.delete(changeId) }) }],
-  }),
-);
+  );
 
 function register<S extends z.ZodRawShape>(
   name: string,
@@ -142,6 +148,7 @@ function register<S extends z.ZodRawShape>(
   handler: (api: Panel, input: z.infer<z.ZodObject<S>>) => Promise<unknown>,
   isPlan = false,
 ) {
+  if (!permit(name, isPlan)) return;
   server.registerTool(
     'asura_' + name,
     {
@@ -414,4 +421,7 @@ plan(
   }),
 );
 
+registerDomains(register, plan);
+registerHosting(register, plan);
+registerRecovery(register, plan);
 await server.connect(new StdioServerTransport());

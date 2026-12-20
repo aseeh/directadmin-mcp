@@ -51,13 +51,18 @@ export const dnsName = z
   .describe('Exact DirectAdmin record name. For a new apex record use the full domain with a trailing dot.');
 export function validateRecord(domain: string, name: string, type: string, value: string) {
   const owner = name.toLowerCase();
-  if (owner.endsWith('.') && owner !== domain + '.' && !owner.endsWith('.' + domain + '.'))
+  if (
+    type !== 'MX' &&
+    owner.endsWith('.') &&
+    owner !== domain.toLowerCase() + '.' &&
+    !owner.endsWith('.' + domain.toLowerCase() + '.')
+  )
     throw new PublicError('Record must belong to the selected zone.');
   if (type === 'A') z.ipv4().parse(value);
   if (type === 'AAAA') z.ipv6().parse(value);
   if (type === 'CNAME' && !/^[\w.-]+\.$/.test(value))
     throw new PublicError('Provide a fully qualified CNAME target ending in a dot.');
-  if (type === 'MX' && !/^\d{1,5}$/.test(value))
+  if (type === 'MX' && (!/^\d{1,5}$/.test(value) || Number(value) > 65535))
     throw new PublicError('DirectAdmin MX uses the exchanger as name and numeric priority as value.');
 }
 
@@ -117,7 +122,7 @@ async function storePrivate(kind: string, data: Buffer | string, ext: string) {
 }
 
 export async function provision(
-  kind: 'database' | 'mailbox',
+  kind: 'database' | 'mailbox' | 'ftp',
   name: string,
   run: (password: string) => Promise<unknown>,
 ) {

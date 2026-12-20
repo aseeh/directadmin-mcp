@@ -58,6 +58,12 @@ test('management over stdio, every plan and apply, and rejected operations', asy
   await call('apply_change', { changeId: previous.changeId }, true);
   await save('fake-key');
   await assert.rejects(stat(join(home, 'requests')));
+  assert.deepEqual(await call('get_account_limits', {}), {
+    mainDomain: 'example.com',
+    limits: { quota: '10' },
+  });
+  await call('preview_delete_domain', site, true);
+  await call('preview_delete_domain', { domain: 'missing.example' }, true);
   assert.deepEqual((await call('list_mailboxes', site)).mailboxes, []);
   assert.equal((await call('list_databases', {})).databases.length, 1);
   assert.equal((await call('list_dns', site)).records.length, 1);
@@ -77,6 +83,7 @@ test('management over stdio, every plan and apply, and rejected operations', asy
     backup_site: site,
     backup_database: db,
     create_database: { suffix: 'app' },
+    delete_domain: { domain: 'second.example' },
     delete_database: db,
     create_mailbox: mail,
     delete_mailbox: mail,
@@ -101,5 +108,10 @@ test('management over stdio, every plan and apply, and rejected operations', asy
   await call('apply_change', { changeId: changed.changeId }, true);
   await symlink(configFile, join(staged, 'secret'));
   await call('preview_deploy', build, true);
+  const audit = await readFile(join(config, 'audit.jsonl'), 'utf8');
+  assert.match(audit, /preview_create_mailbox/);
+  assert.match(audit, /"phase":"success"/);
+  assert.match(audit, /"phase":"failure"/);
+  assert.doesNotMatch(audit, /fake-key|demo2|example.com|changeId|password|index.html/);
   assert.doesNotMatch(await readFile(join(home, 'requests'), 'utf8'), /fake-key/);
 });

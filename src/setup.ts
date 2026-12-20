@@ -1,20 +1,26 @@
 import { createInterface } from 'node:readline/promises';
 import { Writable } from 'node:stream';
-import { saveConfig, configPath, credentials, PublicError } from './config.ts';
+import { environmentConfig, saveConfig, configPath, credentials, PublicError } from './config.ts';
 import { directAdmin } from './directadmin.ts';
 
 async function setup() {
   if (!process.stdin.isTTY || !process.stdout.isTTY)
     throw new PublicError('Run setup in an interactive terminal.');
-  const [flag, domain, extra] = process.argv.slice(2);
-  if (flag !== undefined && (flag !== '--subdomains' || !domain || !/^[a-z0-9.-]+$/i.test(domain) || extra !== undefined))
-    throw new PublicError('Usage: npm run setup [-- --subdomains example.com]');
+  if (environmentConfig())
+    throw new PublicError('Unset DirectAdmin credential environment variables before local setup.');
+  const secure = process.argv.slice(2).includes('--keyring');
+  const [flag, domain, extra] = process.argv.slice(2).filter((v) => v !== '--keyring');
+  if (
+    flag !== undefined &&
+    (flag !== '--subdomains' || !domain || !/^[a-z0-9.-]+$/i.test(domain) || extra !== undefined)
+  )
+    throw new PublicError('Usage: npm run setup -- [--keyring] [--subdomains example.com]');
   let muted = false;
   const output = new Writable({
     write(chunk, _, done) {
       if (!muted) process.stdout.write(chunk);
       done();
-    }
+    },
   });
   const rl = createInterface({ input: process.stdin, output, terminal: true, historySize: 0 });
   const controller = new AbortController();
@@ -30,9 +36,10 @@ async function setup() {
   }
   try {
     const origin = (await ask('DirectAdmin URL (https://hostname:2222): ')).trim();
-    const username = (await ask('DirectAdmin username: ')).trim();
-    const panel = credentials.omit({loginKey: true}).safeParse({origin, username});
-    if (!panel.success) throw new PublicError('Enter an HTTPS panel URL without a path and a valid username.');
+    const username = (await ask('DirectAdmin login username (check your hosting account details): ')).trim();
+    const panel = credentials.omit({ loginKey: true }).safeParse({ origin, username });
+    if (!panel.success)
+      throw new PublicError('Enter an HTTPS panel URL without a path and a valid username.');
     process.stdout.write('Dedicated Login Key for ' + panel.data.origin + ' (hidden): ');
     muted = true;
     const loginKey = await ask('');
@@ -42,8 +49,13 @@ async function setup() {
     if (!parsed.success) throw new PublicError('Invalid Login Key.');
     const api = directAdmin(parsed.data);
     const entries = domain ? await api.subdomains(domain) : await api.domains();
-    await saveConfig(parsed.data);
-    console.log('Connected. Found ' + entries.length + (domain ? ' subdomain(s). Saved ' : ' domain(s). Saved ') + configPath);
+    await saveConfig(parsed.data, secure);
+    console.log(
+      'Connected. Found ' +
+        entries.length +
+        (domain ? ' subdomain(s). Saved ' : ' domain(s). Saved ') +
+        configPath,
+    );
   } finally {
     rl.close();
   }

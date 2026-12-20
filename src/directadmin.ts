@@ -60,7 +60,13 @@ async function readBytes(response: Response, command: string, max: number) {
 
 async function decode(response: Response, command: string) {
   const body = (await readBytes(response, command, 1_048_576)).toString('utf8').trim();
-  if (!body && response.status === 200 && ['POP', 'SUBDOMAINS'].includes(command))
+  if (
+    !body &&
+    response.status === 200 &&
+    ['POP', 'SUBDOMAINS', 'CRON_JOBS', 'FTP', 'EMAIL_FORWARDERS', 'EMAIL_AUTORESPONDER', 'REDIRECT'].includes(
+      command,
+    )
+  )
     return new URLSearchParams();
   if (!body || (/^[<{\[]/.test(body) && !body.startsWith('[]='))) throw invalid();
   const fields = new URLSearchParams(body);
@@ -95,7 +101,9 @@ export function directAdmin(config: Config, request: typeof fetch = fetch) {
     }
   }
 
-  async function get(command: string, params: Record<string, string> = {}) {
+  async function get(command: string, params: Record<string, string> = {}, post = false) {
+    if (!/^[A-Z0-9_]+$/.test(command)) throw invalid();
+    if (post) return decode(await send('/CMD_API_' + command, 'POST', new URLSearchParams(params)), command);
     const query = new URLSearchParams(params).toString();
     const response = await send('/CMD_API_' + command + (query ? '?' + query : ''), 'GET');
     return decode(response, command);
@@ -120,9 +128,8 @@ export function directAdmin(config: Config, request: typeof fetch = fetch) {
     }
   }
 
-  async function change(command: 'SUBDOMAINS' | 'DNS_CONTROL' | 'POP', params: Record<string, string>) {
-    const res = await send('/CMD_API_' + command, 'POST', new URLSearchParams(params));
-    const fields = await decode(res, command);
+  async function change(command: string, params: Record<string, string>) {
+    const fields = await get(command, params, true);
     if (fields.get('error') !== '0') throw invalid();
     return { success: true };
   }
@@ -139,9 +146,11 @@ export function directAdmin(config: Config, request: typeof fetch = fetch) {
 
   return {
     json,
+    legacy: get,
     change,
     download,
     empty,
+    origin: config.origin,
     username: config.username,
     async domains() {
       return list(await get('SHOW_DOMAINS'));

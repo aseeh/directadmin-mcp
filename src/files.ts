@@ -1,9 +1,9 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
-import { join, posix } from 'node:path';
-import { lstat, readdir, open, constants, realpath } from 'node:fs/promises';
+import { dirname, join, posix } from 'node:path';
+import { lstat, readdir, open, constants, realpath, mkdir, writeFile, rename } from 'node:fs/promises';
 import { z } from 'zod';
-import { PublicError } from './config.ts';
+import { PublicError, configPath } from './config.ts';
 import type { Panel } from './directadmin.ts';
 
 export const sitePath = z
@@ -36,6 +36,7 @@ const info = z.object({
 const listing = z.object({ canonicalPath: z.string(), files: z.array(info), filesTotal: z.number() });
 const stat = z.object({ canonicalPath: z.string(), info });
 export function website(api: Panel, domain: string) {
+  if (!/^(?:[a-z0-9-]+\.)+[a-z0-9-]+$/i.test(domain)) throw new PublicError('Invalid domain.');
   const root = 'domains/' + domain + '/public_html';
   function full(path: string) {
     sitePath.parse(path);
@@ -88,7 +89,29 @@ export function website(api: Panel, domain: string) {
     const args = new URLSearchParams({ dir: full(dir), name, overwrite: String(overwrite) });
     return api.empty('/api/filemanager-actions/upload?' + args, form);
   }
+  async function fetchBytes(path: string, limit: number) {
+    const item = await check(path, 'file');
+    if (item.sizeBytes > limit) throw new PublicError('Remote file exceeds the size limit.');
+    const bytes = await api.download(
+      '/api/filemanager/download?' + new URLSearchParams({ path: full(path) }),
+      limit,
+    );
+    if (bytes.length !== item.sizeBytes)
+      throw new PublicError('Downloaded size differs from remote metadata.');
+    return bytes;
+  }
+  async function children(dir: string) {
+    await check(dir);
+    const { files, filesTotal } = await list(dir, 1000);
+    if (files.length !== filesTotal)
+      throw new PublicError('Too many files to inspect this directory safely.');
+    return new Map(files.map((f) => [f.name, f]));
+  }
   return {
+    account: accountId(api),
+    domain,
+    fetchBytes,
+    children,
     check,
     list,
     upload,
@@ -164,9 +187,13 @@ export async function manifest(name: string) {
     }
   }
   async function read(path: string) {
+    filePath.parse(path);
     const file = join(root, path);
     if ((await realpath(file)) !== file) throw fail();
-    const handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW);
+    const handle = await open(
+      file,
+      constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
+    );
     try {
       const s = await handle.stat();
       if (!s.isFile() || s.nlink !== 1 || s.size > 10 * 1024 * 1024) throw fail();
@@ -189,49 +216,250 @@ function digest(bytes: Buffer) {
   return createHash('sha256').update(bytes).digest('hex');
 }
 
+type Site = ReturnType<typeof website>;
+const mib = 1024 * 1024;
+const maxFile = 10 * mib;
+const maxTotal = 50 * mib;
+const uuid = z.string().uuid();
+const hash = z.string().regex(/^[0-9a-f]{64}$/);
+const history = join(dirname(configPath), 'deployments');
+const fileEntry = z.object({ path: filePath, previous: hash.nullable(), deployed: hash });
+const snapshot = z
+  .object({
+    id: uuid,
+    account: hash,
+    domain: z.string(),
+    created: z.string(),
+    files: z.array(fileEntry).max(500),
+    completed: z.number().int().nonnegative(),
+    state: z.enum(['deploying', 'deployed', 'rolling-back', 'rolled-back']),
+  })
+  .refine((s) => s.completed <= s.files.length);
+type Snapshot = z.infer<typeof snapshot>;
+const accountId = (api: Panel) => digest(Buffer.from(JSON.stringify([api.origin, api.username])));
+
+export async function readPrivate(file: string, max: number) {
+  try {
+    if ((await realpath(file)) !== file) throw Error();
+    const fh = await open(
+      file,
+      constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
+    );
+    try {
+      const s = await fh.stat();
+      if (
+        !s.isFile() ||
+        s.nlink !== 1 ||
+        s.size > max ||
+        (process.getuid && (s.uid !== process.getuid() || s.mode & 0o077))
+      )
+        throw Error();
+      const data = await fh.readFile();
+      if (data.length !== s.size) throw Error();
+      return data;
+    } finally {
+      await fh.close();
+    }
+  } catch {
+    throw new PublicError('Expected an owner-only regular backup file within the size limit.');
+  }
+}
+
+function folder(id: string) {
+  return join(history, uuid.parse(id));
+}
+async function save(s: Snapshot) {
+  const dir = folder(s.id);
+  if ((await realpath(dir)) !== dir) throw new PublicError('Linked deployment history is not supported.');
+  const temp = join(dir, randomUUID() + '.tmp');
+  await writeFile(temp, JSON.stringify(s), { mode: 0o600, flag: 'wx' });
+  await rename(temp, join(dir, 'manifest.json'));
+}
+async function load(api: Panel, id: string) {
+  const data = await readPrivate(join(folder(id), 'manifest.json'), 1024 * 1024);
+  const s = snapshot.parse(JSON.parse(data.toString()));
+  if (s.id !== id || s.account !== accountId(api))
+    throw new PublicError('Deployment does not belong to this account.');
+  return s;
+}
+export async function deployments(api: Panel, domain: string) {
+  const found = [];
+  let ids: string[];
+  try {
+    ids = await readdir(history);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw e;
+  }
+  for (const id of ids) {
+    if (!uuid.safeParse(id).success) continue;
+    try {
+      const s = await load(api, id);
+      if (s.domain === domain)
+        found.push({ deploymentId: id, created: s.created, state: s.state, confirmedUploads: s.completed });
+    } catch {
+      /* Ignore unreadable, incomplete or different-account snapshots. */
+    }
+  }
+  return found.sort((a, b) => b.created.localeCompare(a.created));
+}
+
 export async function deploy(
-  site: ReturnType<typeof website>,
+  site: Site,
   plan: Awaited<ReturnType<typeof manifest>>,
   target: string,
   overwrite: boolean,
 ) {
-  const dest = (p: string) => (target ? target + '/' + p : p);
-  const existing = new Map<string, Set<string>>();
+  const dest = (p: string) => filePath.parse(target ? target + '/' + p : p);
+  const staged = new Map<string, Buffer>();
+  const missing = new Set<string>();
+  const original = new Map<string, Buffer>();
+  const journal: Snapshot = {
+    id: randomUUID(),
+    account: site.account,
+    domain: site.domain,
+    created: new Date().toISOString(),
+    files: [],
+    completed: 0,
+    state: 'deploying',
+  };
+  let total = 0;
+  for (const entry of plan.entries) {
+    const path = dest(entry.path);
+    const bytes = await plan.read(entry.path);
+    if (digest(bytes) !== entry.hash || (total += bytes.length) > maxTotal)
+      throw new PublicError('Staged file changed. Preview again.');
+    staged.set(path, bytes);
+  }
+  // Inspect every remote parent and collect original bytes before the first mutation.
+  total = 0;
+  for (const relative of ['', ...plan.dirs]) {
+    const here = relative ? dest(relative) : target;
+    if (missing.has(here)) {
+      for (const dir of plan.dirs.filter((d) => parent(d) === relative)) missing.add(dest(dir));
+      continue;
+    }
+    const children = await site.children(here);
+    for (const dir of plan.dirs.filter((d) => parent(d) === relative)) {
+      const item = children.get(posix.basename(dir));
+      if (!item) missing.add(dest(dir));
+      else if (item.symlink || item.type !== 'dir')
+        throw new PublicError('Conflicting directory: ' + dest(dir));
+    }
+    for (const entry of plan.entries.filter((e) => parent(e.path) === relative)) {
+      const item = children.get(posix.basename(entry.path));
+      if (!item) continue;
+      const path = dest(entry.path);
+      if (!overwrite || item.symlink || item.type !== 'file')
+        throw new PublicError('Conflicting destination: ' + path);
+      const bytes = await site.fetchBytes(path, maxFile);
+      if ((total += bytes.length) > maxTotal) throw new PublicError('Rollback snapshot exceeds 50 MiB.');
+      original.set(path, bytes);
+    }
+  }
+  await mkdir(history, { recursive: true, mode: 0o700 });
+  if ((await realpath(history)) !== history)
+    throw new PublicError('Linked deployment history is not supported.');
+  const dir = folder(journal.id);
+  await mkdir(dir, { mode: 0o700 });
+  const stored = new Set<string>();
+  for (const [path, bytes] of staged) {
+    const old = original.get(path);
+    const previous = old ? digest(old) : null;
+    if (old && previous && !stored.has(previous)) {
+      await writeFile(join(dir, previous), old, { flag: 'wx', mode: 0o600 });
+      stored.add(previous);
+    }
+    journal.files.push({ path, previous, deployed: digest(bytes) });
+  }
+  await save(journal);
   const done: string[] = [];
   let current = target;
   try {
-    for (const dir of ['', ...plan.dirs]) {
-      const here = dir ? dest(dir) : target;
-      current = here;
-      if (dir && !existing.get(parent(dir))?.has(posix.basename(dir))) await site.mkdir(here);
-      const { files, filesTotal } = await site.list(here, 1000);
-      if (files.length < filesTotal) throw new PublicError('Directory too large for deployment preflight.');
-      existing.set(dir, new Set(files.filter((f) => f.type === 'dir' && !f.symlink).map((f) => f.name)));
-      const children = new Map(files.map((f) => [f.name, f]));
-      for (const item of plan.entries.filter((x) => parent(x.path) === dir)) {
-        const match = children.get(posix.basename(item.path));
-        if (match && (!overwrite || match.symlink || match.type !== 'file')) {
-          current = dest(item.path);
-          throw new PublicError('Conflicting destination.');
-        }
-      }
+    for (const path of missing) {
+      current = path;
+      await site.mkdir(path);
     }
-    for (const item of plan.entries) {
-      current = dest(item.path);
-      const bytes = await plan.read(item.path);
-      if (digest(bytes) !== item.hash) throw new PublicError('Staged file changed. Preview again.');
-      await site.upload(current, bytes, overwrite);
-      done.push(current);
+    for (const [path, bytes] of staged) {
+      current = path;
+      const old = original.get(path);
+      if (old && digest(await site.fetchBytes(path, maxFile)) !== digest(old))
+        throw new PublicError('Remote file changed during deployment.');
+      await site.upload(path, bytes, !!old);
+      done.push(path);
+      journal.completed++;
+      await save(journal);
     }
-    return { uploaded: done };
+    journal.state = 'deployed';
+    await save(journal);
+    return { uploaded: done, deploymentId: journal.id };
   } catch (e) {
     throw new PublicError(
-      'Deployment stopped at ' +
+      'Deployment ' +
+        journal.id +
+        ' stopped at ' +
         current +
         ' after ' +
         done.length +
-        ' uploads. Changes may be partial. ' +
-        (e instanceof PublicError ? e.message : 'Check the staged build.'),
+        ' confirmed uploads. Inspect that path before rollback. ' +
+        (e instanceof PublicError ? e.message : ''),
     );
   }
+}
+
+export async function rollbackPlan(api: Panel, domain: string, id: string) {
+  const s = await load(api, id);
+  if (s.domain !== domain || !s.completed || s.state === 'rolled-back')
+    throw new PublicError('No recoverable deployment for this domain and ID.');
+  const changes = s.files.slice(0, s.completed).filter((e) => e.previous !== e.deployed);
+  return {
+    summary: {
+      domain,
+      deploymentId: id,
+      restore: changes.filter((c) => c.previous).map((c) => c.path),
+      trash: changes.filter((c) => !c.previous).map((c) => c.path),
+      state: s.state,
+    },
+    execute: async (api: Panel) => {
+      const current = await load(api, id);
+      if (JSON.stringify(current) !== JSON.stringify(s))
+        throw new PublicError('Deployment changed. Preview again.');
+      const site = website(api, domain);
+      async function needsRestore(c: z.infer<typeof fileEntry>) {
+        const exists = (await site.children(parent(c.path))).has(posix.basename(c.path));
+        const actual = exists ? digest(await site.fetchBytes(c.path, maxFile)) : null;
+        if (actual === c.previous) return false;
+        if (actual !== c.deployed)
+          throw new PublicError('Changed since deployment. Refusing to overwrite ' + c.path);
+        return true;
+      }
+      const prior = new Map<string, Buffer>();
+      let total = 0;
+      for (const c of changes) {
+        await needsRestore(c);
+        if (!c.previous || prior.has(c.previous)) continue;
+        const bytes = await readPrivate(join(folder(id), c.previous), maxFile);
+        if (digest(bytes) !== c.previous || (total += bytes.length) > maxTotal)
+          throw new PublicError('Invalid original file in snapshot.');
+        prior.set(c.previous, bytes);
+      }
+      const restored: string[] = [];
+      const trashed: string[] = [];
+      current.state = 'rolling-back';
+      await save(current);
+      for (const c of changes) {
+        if (!(await needsRestore(c))) continue;
+        if (c.previous) {
+          await site.upload(c.path, prior.get(c.previous)!, true);
+          restored.push(c.path);
+        } else {
+          await site.trash(c.path);
+          trashed.push(c.path);
+        }
+      }
+      current.state = 'rolled-back';
+      await save(current);
+      return { deploymentId: id, restored, trashed };
+    },
+  };
 }
